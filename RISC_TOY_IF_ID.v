@@ -253,27 +253,149 @@ module RISC_TOY (
     end
 
     // ---------------------------------------------------------------------
-    // 5. Stubs: EX / MEM / WB owners replace these
+    // 5. EX / MEM / WB  (뒤쪽 담당)
+    //    - 앞쪽(1~4번 구역)은 수정하지 않음.
+    //    - 1번 구역에서 wire로 선언된 신호는 아래 reg(_r)를 assign으로 연결.
+    //    - 메모리는 항상 1클럭 안에 응답하므로 멈출 일이 없음 → mem_hold = 0.
     // ---------------------------------------------------------------------
-    // EX: ex_jump only for taken J/JL/BR/BRL. BR/BRL: B, J/JL: P+4+S22.
-    assign ex_jump   = 1'b0;
-    assign ex_target = 32'b0;
+
+    // ===== 5-1. EX: 계산 =====
+    // 쪽지 숫자 늘리기 (부호 확장 / 0 확장)
+    wire [31:0] ex_simm17 = {{15{id_ex_imm17[16]}}, id_ex_imm17};
+    wire [31:0] ex_zimm17 = {15'b0, id_ex_imm17};
+    wire [31:0] ex_simm22 = {{10{id_ex_imm22[21]}}, id_ex_imm22};
+    wire [31:0] ex_pc4    = id_ex_pc + 32'd4;          // 바로 다음 줄 = 링크 값
+
+    // 시프트 양: i=1이면 rc 칸 값의 하위 5비트, i=0이면 쪽지의 shamt
+    wire [4:0]  ex_sh     = id_ex_i ? id_ex_rc_val[4:0] : id_ex_shamt;
+    wire [63:0] ex_ror2   = {id_ex_rb_val, id_ex_rb_val} >> ex_sh;  // ROR
+
+    // 명령어 종류 표시
+    wire ex_is_br    = (id_ex_opcode == OP_BR)  || (id_ex_opcode == OP_BRL);
+    wire ex_is_j     = (id_ex_opcode == OP_J)   || (id_ex_opcode == OP_JL);
+    wire ex_is_load  = (id_ex_opcode == OP_LD)  || (id_ex_opcode == OP_LDR);
+    wire ex_is_store = (id_ex_opcode == OP_ST)  || (id_ex_opcode == OP_STR);
+    wire ex_is_rel   = (id_ex_opcode == OP_LDR) || (id_ex_opcode == OP_STR);
+
+    // 계산 결과 (칸에 적을 값)
+    reg [31:0] ex_result;
+    always @(*) begin
+        ex_result = 32'b0;
+        case (id_ex_opcode)
+            OP_ADDI: ex_result = id_ex_rb_val + ex_simm17;
+            OP_ANDI: ex_result = id_ex_rb_val & ex_simm17;
+            OP_ORI:  ex_result = id_ex_rb_val | ex_simm17;
+            OP_MOVI: ex_result = ex_simm17;
+            OP_ADD:  ex_result = id_ex_rb_val + id_ex_rc_val;
+            OP_SUB:  ex_result = id_ex_rb_val - id_ex_rc_val;
+            OP_NEG:  ex_result = 32'b0 - id_ex_rc_val;
+            OP_NOT:  ex_result = ~id_ex_rc_val;
+            OP_AND:  ex_result = id_ex_rb_val & id_ex_rc_val;
+            OP_OR:   ex_result = id_ex_rb_val | id_ex_rc_val;
+            OP_XOR:  ex_result = id_ex_rb_val ^ id_ex_rc_val;
+            OP_LSR:  ex_result = id_ex_rb_val >> ex_sh;
+            OP_ASR:  ex_result = $signed(id_ex_rb_val) >>> ex_sh;
+            OP_SHL:  ex_result = id_ex_rb_val << ex_sh;
+            OP_ROR:  ex_result = ex_ror2[31:0];
+            OP_BRL, OP_JL: ex_result = ex_pc4;          // 돌아올 곳
+            default: ex_result = 32'b0;                 // LD 계열은 WB에서 DRDATA 사용
+        endcase
+    end
+
+    // 창고 주소
+    //   LDR/STR      : P+4 + signExt(imm22)
+    //   LD/ST, rb=31 : zeroExt(imm17)  (절대주소)
+    //   LD/ST, 그 외 : R[rb] + signExt(imm17)
+    wire [31:0] ex_addr = ex_is_rel              ? (ex_pc4 + ex_simm22) :
+                          (id_ex_rb == 5'd31)    ? ex_zimm17 :
+                                                   (id_ex_rb_val + ex_simm17);
+
+    // 분기 조건: rc 칸 값을 부호 있는 수로 검사
+    reg ex_taken;
+    always @(*) begin
+        case (id_ex_cond)
+            3'd0:    ex_taken = 1'b0;                     // never
+            3'd1:    ex_taken = 1'b1;                     // always
+            3'd2:    ex_taken = (id_ex_rc_val == 32'b0);  // zero
+            3'd3:    ex_taken = (id_ex_rc_val != 32'b0);  // nonzero
+            3'd4:    ex_taken = !id_ex_rc_val[31];        // plus (0 포함)
+            3'd5:    ex_taken =  id_ex_rc_val[31];        // minus
+            default: ex_taken = 1'b0;                     // 6, 7 예약
+        endcase
+    end
+
+    // 앞쪽(IF)에 보내는 신호
+    assign ex_jump   = id_ex_valid && (ex_is_j || (ex_is_br && ex_taken));
+    assign ex_target = ex_is_br ? id_ex_rb_val : (ex_pc4 + ex_simm22);
     assign ex_hold   = mem_hold;
 
-    // MEM: DREQ only for valid LD/LDR/ST/STR, never re-issued on stall.
-    assign ex_mem_valid     = 1'b0;
-    assign ex_mem_reg_write = 1'b0;
-    assign ex_mem_ra        = 5'b0;
-    assign mem_hold         = 1'b0;
-    assign DREQ   = 1'b0;
-    assign DRW    = 1'b0;   // 0 write, 1 read
-    assign DADDR  = 30'b0;  // byte address
-    assign DWDATA = 32'b0;
+    // ===== 5-2. EX → MEM 쟁반 =====
+    reg        ex_mem_valid_r, ex_mem_reg_write_r;
+    reg [4:0]  ex_mem_ra_r;
+    reg [31:0] ex_mem_result, ex_mem_addr, ex_mem_sdata;
+    reg        ex_mem_load, ex_mem_store;
 
-    // WB
-    assign wb_we   = 1'b0;
-    assign wb_ra   = 5'b0;
-    assign wb_data = 32'b0;
+    always @(posedge CLK or negedge RSTN) begin
+        if (!RSTN) begin
+            ex_mem_valid_r     <= 1'b0;
+            ex_mem_reg_write_r <= 1'b0;
+            ex_mem_ra_r        <= 5'b0;
+            ex_mem_result      <= 32'b0;
+            ex_mem_addr        <= 32'b0;
+            ex_mem_sdata       <= 32'b0;
+            ex_mem_load        <= 1'b0;
+            ex_mem_store       <= 1'b0;
+        end else begin
+            // invalid(버블)이면 쓰기·메모리 표시를 모두 0으로 → 아무 일도 안 함
+            ex_mem_valid_r     <= id_ex_valid;
+            ex_mem_reg_write_r <= id_ex_valid && id_ex_reg_write;
+            ex_mem_ra_r        <= id_ex_ra;
+            ex_mem_result      <= ex_result;
+            ex_mem_addr        <= ex_addr;
+            ex_mem_sdata       <= id_ex_ra_val;           // ST가 넣을 값 = R[ra]
+            ex_mem_load        <= id_ex_valid && ex_is_load;
+            ex_mem_store       <= id_ex_valid && ex_is_store;
+        end
+    end
+
+    // 앞쪽 stall 검사가 보는 신호 (지금 MEM에 있는 쪽지 정보)
+    assign ex_mem_valid     = ex_mem_valid_r;
+    assign ex_mem_reg_write = ex_mem_reg_write_r;
+    assign ex_mem_ra        = ex_mem_ra_r;
+
+    // ===== 5-3. MEM: 창고 요청 =====
+    // MEM에 1클럭만 머무르므로 같은 store가 두 번 나가지 않음.
+    assign mem_hold = 1'b0;
+    assign DREQ     = RSTN && (ex_mem_load || ex_mem_store);
+    assign DRW      = ex_mem_load;                     // 1 읽기, 0 쓰기
+    assign DADDR    = ex_mem_addr[29:0];               // byte address
+    assign DWDATA   = ex_mem_sdata;
+
+    // ===== 5-4. MEM → WB 쟁반 =====
+    reg        mem_wb_reg_write;
+    reg [4:0]  mem_wb_ra;
+    reg [31:0] mem_wb_result;
+    reg        mem_wb_load;
+
+    always @(posedge CLK or negedge RSTN) begin
+        if (!RSTN) begin
+            mem_wb_reg_write <= 1'b0;
+            mem_wb_ra        <= 5'b0;
+            mem_wb_result    <= 32'b0;
+            mem_wb_load      <= 1'b0;
+        end else begin
+            mem_wb_reg_write <= ex_mem_reg_write_r;    // 이미 valid와 묶여 있음
+            mem_wb_ra        <= ex_mem_ra_r;
+            mem_wb_result    <= ex_mem_result;
+            mem_wb_load      <= ex_mem_load;
+        end
+    end
+
+    // ===== 5-5. WB: 칸에 적기 =====
+    // LD: MEM 끝 에지에 요청이 수락되면 WB 동안 DRDATA에 값이 있음 → 바로 사용
+    assign wb_we   = mem_wb_reg_write;
+    assign wb_ra   = mem_wb_ra;
+    assign wb_data = mem_wb_load ? DRDATA : mem_wb_result;
 
     assign write_enable = RSTN && wb_we;
     assign write_addr   = wb_ra;
